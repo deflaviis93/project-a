@@ -1,4 +1,7 @@
-target/
+# Da target/ serve solo il war eseguibile
+target/*
+!target/*.war
+
 .idea/
 .git/
 .github/
