@@ -52,11 +52,9 @@ jobs:
           name: war
           path: target
 
-      # QEMU emula le altre architetture (qui arm64) sulla macchina amd64 di GitHub
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
 
-      # Buildx è il builder di Docker che sa costruire immagini multi-architettura
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
@@ -86,3 +84,77 @@ jobs:
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+
+  cleanup-registry:
+    needs: docker-build-push
+    # Solo quando è stata pubblicata una nuova immagine
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+    steps:
+      # Tiene le ultime 30 immagini taggate su ghcr.io e cancella il resto.
+      # Gestisce le immagini multi-architettura: non cancella le varianti
+      # amd64/arm64 ancora usate da un'immagine tenuta.
+      - name: Pulizia immagini vecchie su ghcr.io
+        uses: dataaxiom/ghcr-cleanup-action@v1
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          package: project-a
+          keep-n-tagged: 30
+          exclude-tags: develop
+          delete-untagged: true
+
+  deploy-staging:
+    needs: docker-build-push
+    if: github.event_name == 'push' && github.ref == 'refs/heads/develop'
+    runs-on: ubuntu-latest
+    environment:
+      name: staging
+      url: https://project-a-staging.manut.net
+    concurrency:
+      group: deploy-staging
+      cancel-in-progress: false
+    steps:
+      - name: Calcola l'immagine da deployare
+        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY}:sha-${GITHUB_SHA::7}" >> "$GITHUB_ENV"
+
+      - name: Configura SSH
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_KNOWN_HOST: ${{ secrets.SSH_KNOWN_HOST }}
+        run: |
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/id_ed25519
+          printf '%s\n' "$SSH_KNOWN_HOST" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/id_ed25519 ~/.ssh/known_hosts
+
+      - name: Deploy sulla VM
+        env:
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+        run: |
+          echo "Deploy di $IMAGE"
+          ssh -o StrictHostKeyChecking=yes "$SSH_USER@$SSH_HOST" "IMAGE='$IMAGE' bash -s" <<'EOF'
+          set -euo pipefail
+
+          docker pull "$IMAGE"
+          docker rm -f project-a >/dev/null 2>&1 || true
+          docker run -d --name project-a --restart unless-stopped \
+            -p 127.0.0.1:8090:8080 "$IMAGE"
+          EOF
+
+      - name: Pulizia immagini vecchie sulla VM
+        env:
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+        run: |
+          ssh -o StrictHostKeyChecking=yes "$SSH_USER@$SSH_HOST" "REPO='${IMAGE%:*}' bash -s" <<'EOF'
+          # Tocca solo le immagini di project-a, non quelle degli altri progetti sulla VM.
+          # docker image ls le elenca dalla più recente: tiene le prime 30, rimuove le altre.
+          # Senza -f: un'immagine usata da un container non viene rimossa.
+          docker image ls "$REPO" --format '{{.ID}}' \
+            | awk '!visto[$0]++' \
+            | tail -n +31 \
+            | xargs -r docker rmi || true
+          EOF
